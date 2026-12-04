@@ -1,0 +1,101 @@
+name: Ghost Haven starter CI
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/starter-build.yml'
+      - 'app/**'
+      - '*.gradle.kts'
+      - 'gradle.properties'
+permissions:
+  contents: read
+jobs:
+  build-and-launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the exact public commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch --no-tags --depth 1 https://github.com/cybium/ghost-haven.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install Android build tools and API 34 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?Java 17 is missing}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk_root="$RUNNER_TEMP/android-sdk"
+          tools_zip="$RUNNER_TEMP/android-cli.zip"
+          mkdir -p "$sdk_root/cmdline-tools"
+          curl -fLsS --retry 2 --connect-timeout 15 --max-time 180 -o "$tools_zip" https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip
+          echo "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583  $tools_zip" | sha256sum --check
+          unzip -q "$tools_zip" -d "$sdk_root/cmdline-tools"
+          mv "$sdk_root/cmdline-tools/cmdline-tools" "$sdk_root/cmdline-tools/latest"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "$sdk_root/emulator" >> "$GITHUB_PATH"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$sdk_root/cmdline-tools/latest/bin:$PATH"
+          (set +o pipefail; yes | sdkmanager --sdk_root="$sdk_root" --licenses >/dev/null)
+          sdkmanager --sdk_root="$sdk_root" --install 'platforms;android-34' 'build-tools;34.0.0' 'emulator' 'platform-tools' 'system-images;android-34;google_apis;x86_64'
+          printf 'no\n' | avdmanager create avd --force --name ghosthaven-ci --package 'system-images;android-34;google_apis;x86_64'
+      - name: Build debug APK and check its actual permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:?Java 17 is missing}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          gradle_zip="$RUNNER_TEMP/gradle-8.7-bin.zip"
+          curl -fLsS --retry 2 --connect-timeout 15 --max-time 180 -o "$gradle_zip" https://downloads.gradle.org/distributions/gradle-8.7-bin.zip
+          echo "544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d  $gradle_zip" | sha256sum --check
+          unzip -q "$gradle_zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gradle-8.7/bin/gradle" --no-daemon --max-workers=2 :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          "$aapt" dump permissions "$apk" | tee "$RUNNER_TEMP/ghosthaven-permissions.txt"
+          if grep -Eq "android\.permission\.(INTERNET|ACCESS_NETWORK_STATE|RECORD_AUDIO|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|READ_CONTACTS|READ_SMS|READ_PHONE_STATE)'" "$RUNNER_TEMP/ghosthaven-permissions.txt"; then
+            echo 'Unexpected sensitive permission in built APK'
+            exit 1
+          fi
+          sha256sum "$apk"
+          echo 'Debug APK compiled and checked'
+      - name: Install and launch Ghost Haven on Android API 34
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chown "$USER" /dev/kvm
+          fi
+          emulator -accel-check
+          emulator -avd ghosthaven-ci -port 5554 -accel on -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader > "$RUNNER_TEMP/ghosthaven-emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          serial=emulator-5554
+          for ((i=0; i<90; i++)); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              tail -n 80 "$RUNNER_TEMP/ghosthaven-emulator.log"
+              exit 1
+            fi
+            if [[ "$(timeout 5 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then
+              api="$(timeout 10 adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')"
+              echo "Booted Android API $api"
+              test "$api" = 34
+              timeout 90 adb -s "$serial" install app/build/outputs/apk/debug/app-debug.apk | tee "$RUNNER_TEMP/ghosthaven-install.txt"
+              grep -qx Success "$RUNNER_TEMP/ghosthaven-install.txt"
+              timeout 60 adb -s "$serial" shell am start -W -n com.ghosthaven.app/.MainActivity | tr -d '\r' | tee "$RUNNER_TEMP/ghosthaven-launch.txt"
+              grep -qx 'Status: ok' "$RUNNER_TEMP/ghosthaven-launch.txt"
+              sleep 3
+              timeout 5 adb -s "$serial" shell pidof com.ghosthaven.app | grep -Eq '[0-9]+'
+              echo 'Ghost Haven starter installed and launched on API 34'
+              exit 0
+            fi
+            sleep 4
+          done
+          tail -n 80 "$RUNNER_TEMP/ghosthaven-emulator.log"
+          exit 1
