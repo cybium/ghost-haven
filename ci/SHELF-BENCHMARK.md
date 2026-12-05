@@ -1,0 +1,4 @@
+# Blender shelf benchmark
+A manual, bounded CPU render test of three matching-camera stills: day, rear LED off, rear LED on. It is not a build of the game. The workflow uses Blender 4.3.2 and produces frame-specific render timings; use GitHub's job history for queue and setup timing. The artifact contains three images and a timing receipt, and is publicly downloadable while it exists. No graphics card is required.
+
+The snapshot contains original Ghost Haven test geometry and text converted to meshes, plus these [CC0 Poly Haven textures](https://polyhaven.com/license): [Fine Grained Wood](https://polyhaven.com/a/fine_grained_wood), [Wood Table Worn](https://polyhaven.com/a/wood_table_worn), and [Mocha Oak Veneer](https://polyhaven.com/a/mocha_oak_veneer). It does not include the full game, project history or voice files.
